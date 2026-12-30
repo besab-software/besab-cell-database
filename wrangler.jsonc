@@ -4,8 +4,24 @@
   "compatibility_date": "2026-12-30",
   "workers_dev": true,
   "keep_vars": true,
-  "vars": { "INTAKE_MODE": "paused" },
+  "vars": {
+    "INTAKE_MODE": "paused"
+  },
   "ratelimits": [
-    { "name": "INTAKE_RATE", "namespace_id": "3202", "simple": { "limit": 12, "period": 60 } }
+    {
+      "name": "INTAKE_RATE",
+      "namespace_id": "3202",
+      "simple": {
+        "limit": 12,
+        "period": 60
+      }
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "CANDIDATES",
+      "database_name": "besab-cell-candidates",
+      "database_id": "6773786a-c5bc-4bbe-b5f0-9691ed060bce"
+    }
   ]
 }
