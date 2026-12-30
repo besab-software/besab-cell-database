@@ -56,7 +56,7 @@ async function merge(cells, token) {
     let added=0;for(const c of cells){const k=key(c);if(!map.has(k)){map.set(k,c);added++;}}
     if(!added)return response(200,{ok:true,added:0,total:map.size,databaseVersion:doc.databaseVersion});
     if(map.size>MAX_CELLS||doc.databaseVersion>=Number.MAX_SAFE_INTEGER)return response(507,{error:"snapshot_limit"});
-    const next={schemaVersion:1,databaseVersion:doc.databaseVersion+1,cells:[...map.values()]};
+    const next={schemaVersion:1,databaseVersion:doc.databaseVersion+1,source:"BESAB",cells:[...map.values()]};
     const json=JSON.stringify(next,null,2)+"\n";
     if(encoder.encode(json).length>MAX_SNAPSHOT)return response(507,{error:"snapshot_limit"});
     const put=await fetch(API,{method:"PUT",headers:headers(token),redirect:"error",body:JSON.stringify({message:"BESAB: add "+added+" cell profiles",content:encode64(json),sha:file.sha,branch:"main"})});
