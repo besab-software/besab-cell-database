@@ -1,86 +1,74 @@
-const API = "https://api.github.com/repos/besab-software/besab-cell-database/contents/cells.json";
-const MAX_BODY = 64 * 1024, MAX_SNAPSHOT = 750 * 1024, MAX_CELLS = 50000;
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
-function response(status, data) {
-  return new Response(JSON.stringify(data), {status, headers:{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"}});
+const MAX_BODY=65536, MAX_BATCH=50;
+const decoder=new TextDecoder("utf-8",{fatal:true,ignoreBOM:false});
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const lteRanges=[[1,0,599],[2,600,1199],[3,1200,1949],[4,1950,2399],[5,2400,2649],[7,2750,3449],[8,3450,3799],[20,6150,6449],[28,9210,9659],[32,9920,10359],[38,37750,38249],[40,38650,39649],[41,39650,41589]];
+const nrRanges=[[1,422000,434000],[3,361000,376000],[7,524000,538000],[8,185000,192000],[20,158200,164200],[28,151600,160600],[78,620000,653333]];
+const keys=["id","source","rat","plmn","ci","pci","channel","tac","band","bandwidthKHz"];
+function reply(status,data,retry){
+ const headers={"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"};
+ if(retry!==undefined)headers["Retry-After"]=String(retry);
+ return new Response(JSON.stringify(data),{status,headers});
 }
-async function authorized(request, secret) {
-  if (typeof secret !== "string" || secret.length < 32) return false;
-  const header = request.headers.get("Authorization") || "";
-  if (!header.startsWith("Bearer ") || header.length > 512) return false;
-  const [a,b] = await Promise.all([header.slice(7),secret].map(x => crypto.subtle.digest("SHA-256",encoder.encode(x))));
-  const aa = new Uint8Array(a), bb = new Uint8Array(b);
-  let diff = 0; for(let i=0;i<aa.length;i++) diff |= aa[i]^bb[i]; return diff === 0;
+function err(status,error,retry){return reply(status,{error},retry);}
+async function json(req){
+ if(!req.body)throw Error("bad_body");const reader=req.body.getReader(), chunks=[];let total=0;
+ try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>MAX_BODY){await reader.cancel();throw Error("too_large");}chunks.push(value);}}
+ finally{reader.releaseLock();}
+ const bytes=new Uint8Array(total);let at=0;for(const c of chunks){bytes.set(c,at);at+=c.length;}
+ return JSON.parse(decoder.decode(bytes));
 }
-async function readJson(request) {
-  if (!request.body) throw Error("body");
-  const reader = request.body.getReader(), chunks = []; let size=0;
-  try {
-    while (true) {const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>MAX_BODY){await reader.cancel();throw Error("size");}chunks.push(value);}
-  } finally { reader.releaseLock(); }
-  const bytes=new Uint8Array(size);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.length;}
-  return JSON.parse(decoder.decode(bytes));
+function numeric(s,max,required=true){return (!required&&s==="")||(typeof s==="string"&&/^(0|[1-9][0-9]{0,11})$/.test(s)&&Number(s)<=max);}
+function cell(c){
+ if(!c||typeof c!=="object"||Array.isArray(c)||Object.keys(c).some(k=>!keys.includes(k)))throw Error("unexpected_fields");
+ if(!["BESAB","NetMonster"].includes(c.source)||!["LTE","NR","GSM"].includes(c.rat)||!/^262-[0-9]{2,3}$/.test(c.plmn))throw Error("unsupported_profile");
+ const live=c.source==="BESAB",l=c.rat==="LTE",n=c.rat==="NR";
+ if(live&&!l&&!n)throw Error("unsupported_live_rat");
+ const pci=c.pci??"", channel=c.channel??"", tac=c.tac??"", band=c.band??"", bw=c.bandwidthKHz??"";
+ if(!numeric(c.ci,l?268435455:n?68719476735:65535)||!numeric(pci,l?503:n?1007:63,live)||
+    !numeric(channel,l?262143:n?3279165:1023,live)||!numeric(tac,n?16777215:65535,live))throw Error("invalid_radio_values");
+ if(typeof band!=="string"||(band===""?live:!(l?/^B[1-9][0-9]{0,3}$/:n?/^n[1-9][0-9]{0,3}$/:/^G[1-9][0-9]{0,3}$/).test(band)))throw Error("invalid_band");
+ if(typeof bw!=="string"||!(bw===""||(l&&["1400","3000","5000","10000","15000","20000"].includes(bw))))throw Error("invalid_bandwidth");
+ if(band&&channel){const range=(l?lteRanges:n?nrRanges:[]).find(x=>x[0]===Number(band.slice(1)));if(range&&(Number(channel)<range[1]||Number(channel)>range[2]))throw Error("band_channel_conflict");}
+ const profile={rat:c.rat,plmn:c.plmn,ci:c.ci,pci,channel,tac,band,bandwidthKHz:bw};
+ return {key:Object.values(profile).join("/"),profile,source:c.source==="BESAB"?1:2};
 }
-function number(v,max) {
-  return typeof v==="string" && /^(0|[1-9][0-9]*)$/.test(v) && v.length<=12 && Number(v)<=max;
-}
-function cell(c) {
-  if(!c||typeof c!=="object"||Array.isArray(c)) throw Error("cell");
-  const keys=["rat","plmn","ci","pci","channel","tac","band","bandwidthKHz"];
-  if(Object.keys(c).some(k=>!keys.includes(k))) throw Error("unexpected field");
-  const l=c.rat==="LTE", bw=c.bandwidthKHz??"";
-  if(!(l||c.rat==="NR") || typeof c.plmn!=="string" || !/^262-[0-9]{2,3}$/.test(c.plmn) ||
-    !number(c.ci,l?268435455:68719476735) || !number(c.pci,l?503:1007) ||
-    !number(c.channel,l?262143:3279165) || !number(c.tac,l?65535:16777215) ||
-    typeof c.band!=="string" || !(l?/^B[1-9][0-9]{0,3}$/:/^n[1-9][0-9]{0,3}$/).test(c.band) ||
-    !(bw==="" || (l && ["1400","3000","5000","10000","15000","20000"].includes(bw)))) throw Error("invalid cell");
-  return {rat:c.rat,plmn:c.plmn,ci:c.ci,pci:c.pci,channel:c.channel,tac:c.tac,band:c.band,...(bw?{bandwidthKHz:bw}:{})};
-}
-function key(c) { return [c.rat,c.plmn,c.ci,c.pci,c.channel,c.tac,c.band,c.bandwidthKHz||""].join("/"); }
-function decode64(s) {return decoder.decode(Uint8Array.from(atob(s.replace(/\s/g,"")),c=>c.charCodeAt(0)));}
-function encode64(s) {const bytes=encoder.encode(s);let raw=""; for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(raw);}
-function checkSnapshot(doc) {
-  if(!doc||doc.schemaVersion!==1||!Number.isSafeInteger(doc.databaseVersion)||doc.databaseVersion<1||!Array.isArray(doc.cells)||doc.cells.length>MAX_CELLS)throw Error("snapshot");
-  const map=new Map();for(const raw of doc.cells){const c=cell(raw),k=key(c);if(map.has(k))throw Error("duplicate snapshot");map.set(k,c);}
-  return map;
-}
-function headers(token) {return {"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"BESAB-cell-database","Content-Type":"application/json"};}
-async function merge(cells, token) {
-  for(let turn=0;turn<3;turn++){
-    const get=await fetch(API+"?ref=main",{headers:headers(token),redirect:"error"});
-    if(!get.ok)return response(503,{error:"repository_read_failed",githubStatus:get.status});
-    const file=await get.json();
-    if(file.type!=="file"||typeof file.content!=="string"||file.encoding!=="base64"||typeof file.sha!=="string"||file.size>MAX_SNAPSHOT)return response(503,{error:"repository_format"});
-    const doc=JSON.parse(decode64(file.content)),map=checkSnapshot(doc);
-    let added=0;for(const c of cells){const k=key(c);if(!map.has(k)){map.set(k,c);added++;}}
-    if(!added)return response(200,{ok:true,added:0,total:map.size,databaseVersion:doc.databaseVersion});
-    if(map.size>MAX_CELLS||doc.databaseVersion>=Number.MAX_SAFE_INTEGER)return response(507,{error:"snapshot_limit"});
-    const next={schemaVersion:1,databaseVersion:doc.databaseVersion+1,source:"BESAB",cells:[...map.values()]};
-    const json=JSON.stringify(next,null,2)+"\n";
-    if(encoder.encode(json).length>MAX_SNAPSHOT)return response(507,{error:"snapshot_limit"});
-    const put=await fetch(API,{method:"PUT",headers:headers(token),redirect:"error",body:JSON.stringify({message:"BESAB: add "+added+" cell profiles",content:encode64(json),sha:file.sha,branch:"main"})});
-    if(put.ok)return response(200,{ok:true,added,total:map.size,databaseVersion:next.databaseVersion});
-    if(put.status!==409&&put.status!==422)return response(503,{error:"repository_write_failed",githubStatus:put.status});
-  }
-  return response(409,{error:"retry_later"});
-}
+const SQL=`INSERT INTO candidates(profile_key,profile_json,sources)
+ SELECT json_extract(value,'$.key'),json_extract(value,'$.profile'),json_extract(value,'$.source') FROM json_each(?) WHERE 1
+ ON CONFLICT(profile_key) DO UPDATE SET sources=(candidates.sources | excluded.sources)
+ WHERE (candidates.sources & excluded.sources) != excluded.sources
+ RETURNING profile_key`;
+function quota(e){return /(?:daily.*(?:row|read|writ).*limit|(?:row|read|writ).*limit.*daily)/i.test(String(e?.message??e));}
+function resetSeconds(){return Math.ceil((86400000-Date.now()%86400000)/1000);}
 export default {
-  async fetch(request,env) {
-    const path=new URL(request.url).pathname;
-    if(path==="/"&&request.method==="GET")return response(200,{service:"BESAB cells",mode:"owner-test",configured:!!env.GITHUB_TOKEN&&typeof env.UPLOAD_SECRET==="string"&&env.UPLOAD_SECRET.length>=32});
-    if(path!=="/upload")return response(404,{error:"not_found"});
-    if(request.method!=="POST")return response(405,{error:"method_not_allowed"});
-    if(!env.GITHUB_TOKEN||typeof env.UPLOAD_SECRET!=="string"||env.UPLOAD_SECRET.length<32)return response(503,{error:"not_configured"});
-    if(!await authorized(request,env.UPLOAD_SECRET))return response(401,{error:"unauthorized"});
-    if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get("Content-Type")||""))return response(415,{error:"json_required"});
-    let cells;
-    try {
-      const body=await readJson(request);
-      if(!body||Object.keys(body).some(k=>k!=="schemaVersion"&&k!=="cells")||body.schemaVersion!==1||!Array.isArray(body.cells)||body.cells.length<1||body.cells.length>100)throw Error("body");
-      cells=body.cells.map(cell);
-    } catch {return response(400,{error:"invalid_cells"});}
-    try{return await merge(cells,env.GITHUB_TOKEN);}
-    catch{return response(503,{error:"upload_unavailable"});}
+ async fetch(req,env){
+  const path=new URL(req.url).pathname;
+  if(path==="/"&&req.method==="GET")return reply(200,{service:"BESAB cells",mode:"private-candidate-test",schemaVersion:2,configured:!!env.CANDIDATES&&!!env.INTAKE_RATE,intake:env.INTAKE_MODE==="open"?"open":"paused",publication:"disabled"});
+  // Retire the v1 GitHub-write route. Never publish from this worker.
+  if(path==="/upload")return err(410,"legacy_upload_disabled");
+  if(path!=="/v2/intake")return err(404,"not_found");
+  if(req.method!=="POST")return err(405,"method_not_allowed");
+  if(env.INTAKE_MODE!=="open")return err(503,"paused",3600);
+  if(!env.CANDIDATES||!env.INTAKE_RATE)return err(503,"not_configured",3600);
+  if(!/^application\/json(?:\s*;|$)/i.test(req.headers.get("Content-Type")||""))return err(415,"json_required");
+  if(Number(req.headers.get("Content-Length"))>MAX_BODY)return err(413,"too_large");
+  let body;try{body=await json(req);}catch(e){return String(e.message)==="too_large"?err(413,"too_large"):err(400,"invalid_json");}
+  if(!body||Object.keys(body).some(k=>!["schemaVersion","uploadId","batchId","cells"].includes(k))||body.schemaVersion!==2||typeof body.uploadId!=="string"||!uuid.test(body.uploadId)||typeof body.batchId!=="string"||!uuid.test(body.batchId)||!Array.isArray(body.cells)||body.cells.length<1)return err(400,"invalid_batch");
+  if(body.cells.length>MAX_BATCH)return err(413,"too_large");
+  try{const r=await env.INTAKE_RATE.limit({key:body.uploadId});if(!r.success)return err(429,"rate_limited",60);}
+  catch{return err(503,"temporary",60);}
+  const seen=new Set(),results=[],valid=[];
+  for(const item of body.cells){
+   if(!item||typeof item.id!=="string"||!/^[a-f0-9]{64}$/.test(item.id)||seen.has(item.id))return err(400,"invalid_batch_ids");
+   seen.add(item.id);
+   try{const c=cell(item);valid.push({...c,id:item.id});}catch(e){results.push({id:item.id,status:"rejected",reason:e.message});}
   }
+  if(valid.length)try{
+   // One transactional statement, no pre-read, no generic IGNORE; any real DB error aborts.
+   const r=await env.CANDIDATES.prepare(SQL).bind(JSON.stringify(valid)).all();
+   if(r.success!==true||!Array.isArray(r.results))throw Error("unconfirmed_write");
+   const inserted=new Set(r.results.map(x=>x.profile_key));
+   for(const v of valid){const fresh=inserted.delete(v.key);results.push({id:v.id,status:fresh?"stored":"duplicate"});}
+  }catch(e){if(quota(e))return err(503,"quota_exhausted",resetSeconds());return err(503,"temporary",60);}
+  return reply(200,{schemaVersion:2,batchId:body.batchId,results});
+ }
 };

@@ -3,5 +3,9 @@
   "main": "worker.mjs",
   "compatibility_date": "2026-12-30",
   "workers_dev": true,
-  "keep_vars": true
+  "keep_vars": true,
+  "vars": { "INTAKE_MODE": "paused" },
+  "ratelimits": [
+    { "name": "INTAKE_RATE", "namespace_id": "3202", "simple": { "limit": 12, "period": 60 } }
+  ]
 }
